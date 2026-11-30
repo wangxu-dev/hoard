@@ -1,6 +1,11 @@
 package source
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo"
+)
 
 func TestBilibiliIdentity(t *testing.T) {
 	for _, tc := range []struct {
@@ -35,5 +40,35 @@ func TestBilibiliNavigation(t *testing.T) {
 		if bilibiliURL(tc.url) != tc.allowed {
 			t.Fatal("incorrect navigation boundary")
 		}
+	}
+}
+
+func TestBilibiliStatusDoesNotHoldMutexDuringPageRead(t *testing.T) {
+	e := NewEngine()
+	e.source = "bilibili"
+	e.window = &mygo.Window{}
+	e.ready = true
+	e.readPage = func(_ *mygo.Window) (string, bool) {
+		acquired := make(chan struct{})
+		go func() {
+			e.mu.Lock()
+			e.ready = false
+			e.mu.Unlock()
+			close(acquired)
+		}()
+		select {
+		case <-acquired:
+		case <-time.After(time.Second):
+			t.Error("Status() held mu across page read, deadlocking main-thread callback")
+		}
+		return "https://www.bilibili.com/", false
+	}
+
+	got := e.Status()
+	if !got.Open || !got.Ready || got.URL != "https://www.bilibili.com/" || got.Loading {
+		t.Fatalf("unexpected status: %+v", got)
+	}
+	if e.Status().Ready {
+		t.Fatal("expected ready update from concurrent callback to take effect")
 	}
 }
