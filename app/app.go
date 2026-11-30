@@ -54,41 +54,44 @@ type App struct {
 
 func (a *App) OpenDouyin() (douyin.Status, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.accountID == "" {
 		if _, err := a.addLocked("douyin"); err != nil {
+			a.mu.Unlock()
 			return douyin.Status{}, err
 		}
 	} else if a.sessionCtx == nil || a.sessionCtx.Err() != nil {
 		if err := a.restoreLocked(); err != nil {
+			a.mu.Unlock()
 			return douyin.Status{}, err
 		}
 	}
+	a.mu.Unlock()
 	return a.Engine.OpenDouyin()
 }
 func (a *App) EnsureSession() (douyin.Status, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.accountID == "" || a.sessionCtx == nil || a.sessionCtx.Err() != nil {
 		if err := a.restoreLocked(); err != nil {
+			a.mu.Unlock()
 			return douyin.Status{}, err
 		}
 	}
-	if a.accountID == "" {
+	hasAccount := a.accountID != ""
+	a.mu.Unlock()
+	if !hasAccount {
 		return douyin.Status{}, nil
 	}
 	return a.Engine.EnsureSession()
 }
-func (a *App) ShowDouyin() error     { a.mu.Lock(); defer a.mu.Unlock(); return a.Engine.ShowDouyin() }
-func (a *App) HideDouyin()           { a.mu.Lock(); defer a.mu.Unlock(); a.Engine.HideDouyin() }
-func (a *App) Status() douyin.Status { a.mu.Lock(); defer a.mu.Unlock(); return a.Engine.Status() }
+func (a *App) ShowDouyin() error     { return a.Engine.ShowDouyin() }
+func (a *App) HideDouyin()           { a.Engine.HideDouyin() }
+func (a *App) Status() douyin.Status { return a.Engine.Status() }
 
 func (a *App) CheckLogin() (douyin.LoginState, error) {
 	a.mu.Lock()
 	ctx := a.sessionCtx
-	ready := a.Engine.Status().Ready
 	a.mu.Unlock()
-	if ctx == nil || !ready {
+	if ctx == nil || !a.Engine.Status().Ready {
 		return douyin.LoginState{Detail: "NOT_READY"}, nil
 	}
 	a.requestMu.Lock()
