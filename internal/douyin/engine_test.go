@@ -3,6 +3,9 @@ package douyin
 import (
 	"context"
 	"testing"
+	"time"
+
+	"github.com/egoist/mygo"
 )
 
 func TestEngineRequiresAccountSession(t *testing.T) {
@@ -52,5 +55,37 @@ func TestLoginPageClass(t *testing.T) {
 		if got := loginPageClass(tc.url); got != tc.want {
 			t.Errorf("got %s want %s", got, tc.want)
 		}
+	}
+}
+
+func TestStatusDoesNotHoldMutexDuringPageRead(t *testing.T) {
+	e := &Engine{
+		douyin:   &mygo.Window{},
+		domReady: true,
+	}
+	e.readPage = func(_ *mygo.Window) (string, bool) {
+		// Simulate a main-thread callback (OnDOMReady / OnClosed) acquiring e.mu
+		// while Status() is waiting on the main thread for page.URL()/IsLoading().
+		acquired := make(chan struct{})
+		go func() {
+			e.mu.Lock()
+			e.domReady = false
+			e.mu.Unlock()
+			close(acquired)
+		}()
+		select {
+		case <-acquired:
+		case <-time.After(time.Second):
+			t.Error("Status() held mu across page read, deadlocking main-thread callback")
+		}
+		return "https://www.douyin.com/user/self", false
+	}
+
+	got := e.Status()
+	if !got.Open || !got.Ready || got.URL != "https://www.douyin.com/user/self" || got.Loading {
+		t.Fatalf("unexpected status: %+v", got)
+	}
+	if e.Status().Ready {
+		t.Fatal("expected domReady update from concurrent callback to take effect")
 	}
 }

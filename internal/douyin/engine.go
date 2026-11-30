@@ -11,33 +11,60 @@ import (
 	"github.com/egoist/mygo"
 )
 
+// Engine manages the hidden Douyin WebView and its session state.
+// Lock hierarchy: opMu -> mygo main thread -> mu.
+// opMu serializes window lifecycle transitions and is never taken by main-thread callbacks.
+// mu is a leaf lock protecting douyin, sess, domReady, and readyAt; it must never be held across mygo calls.
 type Engine struct {
+	opMu     sync.Mutex
 	mu       sync.Mutex
 	douyin   *mygo.Window
 	sess     *mygo.Session
 	domReady bool
 	// readyAt is when the current document last passed the full readiness gate.
 	readyAt time.Time
+	// readPage is an optional test hook overriding Status()'s main-thread page queries.
+	readPage func(*mygo.Window) (url string, loading bool)
 }
 
 func (a *Engine) UseSession(name string, show bool) error {
 	if name == "" {
 		return fmt.Errorf("SESSION_REQUIRED")
 	}
-	a.Close()
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.sess = mygo.NewSession(name)
-	a.openWindowLocked(show)
-	return nil
+	old := a.douyin
+	a.douyin = nil
+	a.domReady = false
+	a.readyAt = time.Time{}
+	a.sess = nil
+	a.mu.Unlock()
+
+	if old != nil {
+		old.Close()
+	}
+	sess := mygo.NewSession(name)
+
+	a.mu.Lock()
+	a.sess = sess
+	a.mu.Unlock()
+
+	return a.ensureWindow(show)
 }
 
 func (a *Engine) Close() {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
 	a.mu.Lock()
 	win := a.douyin
 	a.douyin = nil
 	a.domReady = false
+	a.readyAt = time.Time{}
 	a.mu.Unlock()
+
 	if win != nil {
 		win.Close()
 	}
@@ -47,15 +74,23 @@ func (a *Engine) ClearSession(name string) error {
 	return mygo.NewSession(name).ClearData(mygo.SiteDataAll)
 }
 
-func (a *Engine) openWindowLocked(show bool) Status {
-	if a.douyin != nil {
+func (a *Engine) ensureWindow(show bool) error {
+	a.mu.Lock()
+	win, sess := a.douyin, a.sess
+	a.mu.Unlock()
+
+	if win != nil {
 		if show {
-			a.douyin.Show()
-			a.douyin.Focus()
+			win.Show()
+			win.Focus()
 		}
-		return a.statusLocked()
+		return nil
 	}
-	win := mygo.NewWindow(mygo.WindowOptions{
+	if sess == nil {
+		return fmt.Errorf("SESSION_REQUIRED")
+	}
+
+	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:     "抖音登录",
 		Width:     1100,
 		Height:    800,
@@ -66,7 +101,7 @@ func (a *Engine) openWindowLocked(show bool) Status {
 		Page: mygo.PageOptions{
 			Untrusted:       true,
 			PreloadScript:   `document.addEventListener('play', e => { if (e.target instanceof HTMLMediaElement) { e.target.muted = true; e.target.pause(); } }, true);`,
-			Session:         a.sess,
+			Session:         sess,
 			SwipeNavigation: true,
 		},
 	})
@@ -79,8 +114,6 @@ func (a *Engine) openWindowLocked(show bool) Status {
 	win.Page().OnRenderProcessGone(func(_ string) { log.Print("[hoard:douyin] web content process exited") })
 	win.Page().OnDidFailLoad(func(err *mygo.LoadError) { log.Printf("[hoard:douyin] page load failed code=%d", err.Code) })
 	win.Page().SetAudioMuted(true)
-	a.domReady = false
-	a.readyAt = time.Time{}
 	win.Page().OnDOMReady(func() {
 		parsed, err := url.Parse(win.Page().URL())
 		if err != nil || parsed.Scheme != "https" || (parsed.Hostname() != "douyin.com" && !strings.HasSuffix(parsed.Hostname(), ".douyin.com")) {
@@ -97,14 +130,22 @@ func (a *Engine) openWindowLocked(show bool) Status {
 		a.mu.Lock()
 		if a.douyin == win {
 			a.douyin = nil
+			a.domReady = false
+			a.readyAt = time.Time{}
 		}
 		a.mu.Unlock()
 	})
+
+	a.mu.Lock()
 	a.douyin = win
+	a.domReady = false
+	a.readyAt = time.Time{}
+	a.mu.Unlock()
+
 	if err := win.Page().LoadURL("https://www.douyin.com/user/self"); err != nil {
 		log.Print("[hoard:douyin] initial navigation request failed")
 	}
-	return a.statusLocked()
+	return nil
 }
 
 func douyinNavigationAllowed(raw string) bool {
@@ -137,21 +178,23 @@ func loginPageClass(raw string) string {
 }
 
 func (a *Engine) OpenDouyin() (Status, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.sess == nil {
-		return Status{}, fmt.Errorf("SESSION_REQUIRED")
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	if err := a.ensureWindow(true); err != nil {
+		return Status{}, err
 	}
-	return a.openWindowLocked(true), nil
+	return a.Status(), nil
 }
 
 func (a *Engine) EnsureSession() (Status, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.sess == nil {
-		return Status{}, fmt.Errorf("SESSION_REQUIRED")
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	if err := a.ensureWindow(false); err != nil {
+		return Status{}, err
 	}
-	return a.openWindowLocked(false), nil
+	return a.Status(), nil
 }
 
 func (a *Engine) CookiePresent() bool {
@@ -176,42 +219,49 @@ func (a *Engine) CookiePresent() bool {
 
 func (a *Engine) ShowDouyin() error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.douyin == nil {
+	win := a.douyin
+	a.mu.Unlock()
+	if win == nil {
 		return fmt.Errorf("未打开抖音")
 	}
-	a.douyin.Show()
-	a.douyin.Focus()
+	win.Show()
+	win.Focus()
 	return nil
 }
 
 func (a *Engine) HideDouyin() {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.douyin != nil {
-		a.douyin.Hide()
+	win := a.douyin
+	a.mu.Unlock()
+	if win != nil {
+		win.Hide()
 	}
 }
 
 func (a *Engine) Status() Status {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.statusLocked()
-}
-
-func (a *Engine) statusLocked() Status {
-	if a.douyin == nil {
+	win, ready, readPage := a.douyin, a.domReady, a.readPage
+	a.mu.Unlock()
+	if win == nil {
 		return Status{}
 	}
-	page := a.douyin.Page()
-	return Status{Open: true, Ready: a.domReady, URL: page.URL(), Loading: page.IsLoading()}
+	var currentURL string
+	var loading bool
+	if readPage != nil {
+		currentURL, loading = readPage(win)
+	} else {
+		page := win.Page()
+		currentURL, loading = page.URL(), page.IsLoading()
+	}
+	return Status{Open: true, Ready: ready, URL: currentURL, Loading: loading}
 }
 
 func (a *Engine) page() (*mygo.Page, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.douyin == nil || !a.domReady {
+	win, ready := a.douyin, a.domReady
+	a.mu.Unlock()
+	if win == nil || !ready {
 		return nil, fmt.Errorf("PAGE_NOT_READY")
 	}
-	return a.douyin.Page(), nil
+	return win.Page(), nil
 }
