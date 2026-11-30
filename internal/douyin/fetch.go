@@ -260,19 +260,26 @@ func (a *Engine) PageState(ctx context.Context) PageState {
 
 // Recycle reloads the hidden page so the page SDK starts a fresh segment.
 func (a *Engine) Recycle() error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.douyin == nil {
+	win := a.douyin
+	if win == nil {
+		a.mu.Unlock()
 		return errors.New("PAGE_NOT_READY")
 	}
 	a.domReady = false
 	a.readyAt = time.Time{}
-	return a.douyin.Page().LoadURL("https://www.douyin.com/user/self?from_tab_name=main&showTab=like")
+	a.mu.Unlock()
+
+	return win.Page().LoadURL("https://www.douyin.com/user/self?from_tab_name=main&showTab=like")
 }
 
 // Visible reports whether the account window is on screen.
 func (a *Engine) Visible() bool {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.douyin != nil && a.douyin.IsVisible()
+	win := a.douyin
+	a.mu.Unlock()
+	return win != nil && win.IsVisible()
 }

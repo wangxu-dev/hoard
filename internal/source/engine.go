@@ -14,13 +14,18 @@ import (
 )
 
 // Engine routes account windows while retaining the existing Douyin request API.
+// Lock hierarchy: opMu -> mygo main thread -> mu.
+// opMu serializes window lifecycle transitions and is never taken by main-thread callbacks.
+// mu is a leaf lock protecting source, session, window, and ready; it must never be held across mygo calls.
 type Engine struct {
 	*douyin.Engine
-	mu      sync.Mutex
-	source  string
-	session string
-	window  *mygo.Window
-	ready   bool
+	opMu     sync.Mutex
+	mu       sync.Mutex
+	source   string
+	session  string
+	window   *mygo.Window
+	ready    bool
+	readPage func(*mygo.Window) (url string, loading bool)
 }
 
 func NewEngine() *Engine         { return &Engine{Engine: &douyin.Engine{}, source: "douyin"} }
@@ -42,19 +47,27 @@ func (e *Engine) UseSourceSession(source, name string, show bool) error {
 	if source == "douyin" {
 		return e.Engine.UseSession(name, show)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.openLocked(show)
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	return e.openBilibili(show)
 }
-func (e *Engine) openLocked(show bool) error {
-	if e.window != nil {
+func (e *Engine) openBilibili(show bool) error {
+	e.mu.Lock()
+	win, session := e.window, e.session
+	e.mu.Unlock()
+
+	if win != nil {
 		if show {
-			e.window.Show()
-			e.window.Focus()
+			win.Show()
+			win.Focus()
 		}
 		return nil
 	}
-	win := mygo.NewWindow(mygo.WindowOptions{Title: "Hoard · Bilibili", Width: 1100, Height: 800, Hidden: !show, URL: "about:blank", Page: mygo.PageOptions{Untrusted: true, Session: mygo.NewSession(e.session)}})
+	if session == "" {
+		return errors.New("SESSION_REQUIRED")
+	}
+
+	win = mygo.NewWindow(mygo.WindowOptions{Title: "Hoard · Bilibili", Width: 1100, Height: 800, Hidden: !show, URL: "about:blank", Page: mygo.PageOptions{Untrusted: true, Session: mygo.NewSession(session)}})
 	win.Page().SetUserAgent(win.Page().UserAgent() + " Version/27.0 Safari/605.1.15")
 	win.Page().SetAudioMuted(true)
 	win.Page().OnWillNavigate(func(event *mygo.NavigateEvent) {
@@ -79,8 +92,12 @@ func (e *Engine) openLocked(show bool) error {
 		}
 		e.mu.Unlock()
 	})
+
+	e.mu.Lock()
 	e.window = win
 	e.ready = false
+	e.mu.Unlock()
+
 	return win.Page().LoadURL("https://www.bilibili.com/")
 }
 func bilibiliURL(raw string) bool {
@@ -89,6 +106,9 @@ func bilibiliURL(raw string) bool {
 }
 func (e *Engine) Close() {
 	e.Engine.Close()
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
 	e.mu.Lock()
 	win := e.window
 	e.window = nil
@@ -99,44 +119,55 @@ func (e *Engine) Close() {
 	}
 }
 func (e *Engine) Status() douyin.Status {
-	if e.Source() == "douyin" {
+	e.mu.Lock()
+	src, win, ready, readPage := e.source, e.window, e.ready, e.readPage
+	e.mu.Unlock()
+
+	if src == "douyin" {
 		return e.Engine.Status()
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.window == nil {
+	if win == nil {
 		return douyin.Status{}
 	}
-	return douyin.Status{Open: true, Ready: e.ready, URL: e.window.Page().URL(), Loading: e.window.Page().IsLoading()}
+	var currentURL string
+	var loading bool
+	if readPage != nil {
+		currentURL, loading = readPage(win)
+	} else {
+		page := win.Page()
+		currentURL, loading = page.URL(), page.IsLoading()
+	}
+	return douyin.Status{Open: true, Ready: ready, URL: currentURL, Loading: loading}
 }
 func (e *Engine) EnsureSession() (douyin.Status, error) {
 	if e.Source() == "douyin" {
 		return e.Engine.EnsureSession()
 	}
-	e.mu.Lock()
-	err := e.openLocked(false)
-	e.mu.Unlock()
+	e.opMu.Lock()
+	err := e.openBilibili(false)
+	e.opMu.Unlock()
 	return e.Status(), err
 }
 func (e *Engine) OpenDouyin() (douyin.Status, error) {
 	if e.Source() == "douyin" {
 		return e.Engine.OpenDouyin()
 	}
-	e.mu.Lock()
-	err := e.openLocked(true)
-	e.mu.Unlock()
+	e.opMu.Lock()
+	err := e.openBilibili(true)
+	e.opMu.Unlock()
 	return e.Status(), err
 }
 func (e *Engine) ShowDouyin() error { _, err := e.OpenDouyin(); return err }
 func (e *Engine) HideDouyin() {
-	if e.Source() == "douyin" {
+	e.mu.Lock()
+	src, win := e.source, e.window
+	e.mu.Unlock()
+	if src == "douyin" {
 		e.Engine.HideDouyin()
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.window != nil {
-		e.window.Hide()
+	if win != nil {
+		win.Hide()
 	}
 }
 func (e *Engine) SaveLogin(ctx context.Context) bool {
